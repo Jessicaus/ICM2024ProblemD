@@ -1,0 +1,216 @@
+import pandas as pd
+import os
+import matplotlib.pyplot as plt
+
+folder_path = "all_csv"
+
+data_dict = {}
+
+for file in os.listdir(folder_path):
+    if file.endswith(".csv"):
+        file_path = os.path.join(folder_path, file)
+        df = pd.read_csv(file_path)
+        name = file.replace(".csv", "")
+        data_dict[name] = df
+
+print("Loaded files:", list(data_dict.keys()))
+
+
+def reshape_monthly(df, value_name):
+    df = df.copy()
+    df.columns = df.columns.astype(str).str.strip()
+
+    month_names = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    ]
+
+    month_map = {
+        "jan": "Jan", "january": "Jan",
+        "feb": "Feb", "february": "Feb",
+        "mar": "Mar", "march": "Mar",
+        "apr": "Apr", "april": "Apr",
+        "may": "May",
+        "jun": "Jun", "june": "Jun",
+        "jul": "Jul", "july": "Jul",
+        "aug": "Aug", "august": "Aug",
+        "sep": "Sep", "sept": "Sep", "september": "Sep",
+        "oct": "Oct", "october": "Oct",
+        "nov": "Nov", "november": "Nov",
+        "dec": "Dec", "december": "Dec"
+    }
+
+    df = df.rename(columns={
+        col: month_map.get(str(col).strip().lower(), col)
+        for col in df.columns
+    })
+
+    # 找真正的年份列
+    year_col = None
+
+    for col in df.columns:
+        temp = pd.to_numeric(df[col], errors="coerce")
+        valid_years = temp.between(1800, 2100).sum()
+
+        if valid_years > len(df) * 0.5:
+            year_col = col
+            break
+
+    if year_col is None:
+        # 如果年份在 index 里
+        df = df.reset_index()
+        for col in df.columns:
+            temp = pd.to_numeric(df[col], errors="coerce")
+            valid_years = temp.between(1800, 2100).sum()
+
+            if valid_years > len(df) * 0.5:
+                year_col = col
+                break
+
+    if year_col is None:
+        print("Cannot find Year column")
+        print(df.head())
+        print(df.columns)
+        return pd.DataFrame(columns=["Year", "Month", value_name])
+
+    df = df.rename(columns={year_col: "Year"})
+
+    keep_cols = ["Year"] + [m for m in month_names if m in df.columns]
+    df = df[keep_cols]
+
+    long_df = df.melt(
+        id_vars=["Year"],
+        value_vars=[m for m in month_names if m in df.columns],
+        var_name="Month",
+        value_name=value_name
+    )
+
+    long_df["Year"] = pd.to_numeric(long_df["Year"], errors="coerce")
+
+    long_df[value_name] = (
+        long_df[value_name]
+        .astype(str)
+        .str.replace(",", "", regex=False)
+        .str.replace("\t", "", regex=False)
+        .str.strip()
+    )
+
+    long_df[value_name] = pd.to_numeric(long_df[value_name], errors="coerce")
+
+    long_df = long_df.dropna(subset=["Year", value_name])
+    long_df["Year"] = long_df["Year"].astype(int)
+
+    return long_df
+
+
+def reshape_runoff(df):
+    df = df.copy()
+
+    # remove tabs/spaces in column names
+    df.columns = df.columns.astype(str).str.replace("\t", "", regex=False).str.strip()
+
+    # date column is YYYY-MM
+    df["Date"] = pd.to_datetime(df["YYYY-MM"], errors="coerce")
+
+    # clean flow_cms
+    df["runoff"] = (
+        df["flow_cms"]
+        .astype(str)
+        .str.replace("\t", "", regex=False)
+        .str.strip()
+    )
+
+    df["runoff"] = pd.to_numeric(df["runoff"], errors="coerce")
+
+    df["Year"] = df["Date"].dt.year
+    df["Month"] = df["Date"].dt.strftime("%b")
+
+    df = df.dropna(subset=["Year", "Month", "runoff"])
+    df["Year"] = df["Year"].astype(int)
+
+    return df[["Year", "Month", "runoff"]]
+
+
+lake_codes = ["sup", "mic", "hur", "eri", "ont", "stc", "geo"]
+
+results = []
+
+for lake in lake_codes:
+    prc_key = f"prc_{lake}_lake"
+    evap_key = f"evaporation_{lake}"
+    runoff_key = f"runoff_{lake}_arm"
+
+    print("\nChecking lake:", lake)
+
+    if prc_key in data_dict and evap_key in data_dict and runoff_key in data_dict:
+        prc = reshape_monthly(data_dict[prc_key], "precipitation")
+        evap = reshape_monthly(data_dict[evap_key], "evaporation")
+        runoff = reshape_runoff(data_dict[runoff_key])
+
+        print("precipitation shape:", prc.shape)
+        print("evaporation shape:", evap.shape)
+        print("runoff shape:", runoff.shape)
+
+        print("prc year range:", prc["Year"].min(), prc["Year"].max())
+        print("evap year range:", evap["Year"].min(), evap["Year"].max())
+        print("runoff year range:", runoff["Year"].min(), runoff["Year"].max())
+
+        df = prc.merge(evap, on=["Year", "Month"], how="inner")
+        print("After precipitation + evaporation merge:", df.shape)
+
+        df = df.merge(runoff, on=["Year", "Month"], how="inner")
+        print("After adding runoff:", df.shape)
+
+        if df.empty:
+            print("WARNING: merged data is empty for", lake)
+            continue
+
+        df["lake"] = lake
+        df["water_balance"] = df["precipitation"] - df["evaporation"] + df["runoff"]
+
+        results.append(df)
+
+    else:
+        print(f"Missing data for lake: {lake}")
+
+        if prc_key not in data_dict:
+            print("Missing:", prc_key)
+        if evap_key not in data_dict:
+            print("Missing:", evap_key)
+        if runoff_key not in data_dict:
+            print("Missing:", runoff_key)
+
+
+if len(results) > 0:
+    all_water_balance = pd.concat(results, ignore_index=True)
+
+    print("\nFinal data preview:")
+    print(all_water_balance.head())
+
+    print("\nFinal data info:")
+    print(all_water_balance.info())
+
+    all_water_balance.to_csv("great_lakes_water_balance.csv", index=False)
+    print("Saved: great_lakes_water_balance.csv")
+
+    for lake in all_water_balance["lake"].unique():
+        lake_df = all_water_balance[all_water_balance["lake"] == lake].copy()
+
+        lake_df["Date"] = pd.to_datetime(
+            lake_df["Year"].astype(str) + "-" + lake_df["Month"],
+            format="%Y-%b"
+        )
+
+        lake_df = lake_df.sort_values("Date")
+
+        plt.figure(figsize=(12, 5))
+        plt.plot(lake_df["Date"], lake_df["water_balance"])
+        plt.title(f"Simplified Water Balance for Lake {lake.upper()}")
+        plt.xlabel("Time")
+        plt.ylabel("Water Balance = P - E + R")
+        plt.xticks(rotation=45)
+        plt.tight_layout()
+        plt.show()
+
+else:
+    print("\nNo valid data was created.")
